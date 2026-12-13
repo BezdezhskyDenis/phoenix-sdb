@@ -1,6 +1,5 @@
-// VERSION 2.2 (Suggested Upgrade): C:\Users\Production\Documents\Phoenix SDB\backend\complianceRoutes.js
+// C:\Users\Production\Documents\Phoenix SDB\backend\complianceRoutes.js
 
-// Statutory intervals in months per Work Safety Ordinance [New Version], 1970 (Nevo 74793) & ISMB
 const STATUTORY_INTERVAL_MONTHS = {
   LIFTING_ACCESSORY: { label: "אביזר הרמה - סעיף 71 לפקודה (כל 6 חודשים)", months: 6 },
   ELEVATOR: { label: "מעלית נוסעים/משא - סעיף 59 לפקודה (כל 6 חודשים)", months: 6 },
@@ -27,8 +26,8 @@ function getInspectionCompliance(nextDateStr) {
   return { status: "תסקיר בתוקף", daysLeft: diffDays, code: "VALID" };
 }
 
-module.exports = function registerComplianceRoutes(app, db) {
-  db.exec(`
+module.exports = async function registerComplianceRoutes(app, db) {
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS equipment_inspections (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       equipment_name TEXT NOT NULL,
@@ -69,10 +68,9 @@ module.exports = function registerComplianceRoutes(app, db) {
     );
   `);
 
-  // Seed 1 sample lifting machine inspection if empty
-  const eqCount = db.prepare("SELECT COUNT(*) as count FROM equipment_inspections").get().count;
-  if (eqCount === 0) {
-    db.prepare(`
+  const eqRow = await db.prepare("SELECT COUNT(*) as count FROM equipment_inspections").get();
+  if (Number(eqRow?.count || 0) === 0) {
+    await db.prepare(`
       INSERT INTO equipment_inspections
       (equipment_name, serial_number, category_code, category_label, location, inspector_name, inspector_license, last_inspection_date, next_inspection_date, findings)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -91,37 +89,42 @@ module.exports = function registerComplianceRoutes(app, db) {
   }
 
   // Equipment Inspections Endpoints
-  app.get("/api/equipment", (req, res) => {
-    const rows = db.prepare("SELECT * FROM equipment_inspections ORDER BY next_inspection_date ASC").all();
-    const enriched = rows.map((r) => {
-      const comp = getInspectionCompliance(r.next_inspection_date);
-      return { ...r, compliance_status: comp.status, days_left: comp.daysLeft, compliance_code: comp.code };
-    });
-    res.json(enriched);
+  app.get("/api/equipment", async (req, res) => {
+    try {
+      const rows = await db.prepare("SELECT * FROM equipment_inspections ORDER BY next_inspection_date ASC").all();
+      const enriched = rows.map((r) => {
+        const comp = getInspectionCompliance(r.next_inspection_date);
+        return { ...r, compliance_status: comp.status, days_left: comp.daysLeft, compliance_code: comp.code };
+      });
+      res.json(enriched);
+    } catch (err) {
+      console.error("GET /api/equipment error:", err);
+      res.status(500).json({ error: "שגיאה בטעינת פנקס הציוד." });
+    }
   });
 
-  app.post("/api/equipment", (req, res) => {
-    const {
-      equipment_name, serial_number, category_code, location,
-      inspector_name, inspector_license, last_inspection_date, findings
-    } = req.body;
-
-    if (!equipment_name || !serial_number || !category_code || !location || !inspector_name || !last_inspection_date) {
-      return res.status(400).json({ error: "יש למלא את כל שדות החובה של תסקיר הבדיקה." });
-    }
-
-    const rule = STATUTORY_INTERVAL_MONTHS[category_code];
-    if (!rule) {
-      return res.status(400).json({ error: "קטגוריית ציוד לא חוקית." });
-    }
-
-    const nextDate = calculateNextInspectionDate(last_inspection_date, category_code);
-    if (!nextDate) {
-      return res.status(400).json({ error: "תאריך בדיקה אחרונה אינו תקין." });
-    }
-
+  app.post("/api/equipment", async (req, res) => {
     try {
-      const result = db.prepare(`
+      const {
+        equipment_name, serial_number, category_code, location,
+        inspector_name, inspector_license, last_inspection_date, findings
+      } = req.body;
+
+      if (!equipment_name || !serial_number || !category_code || !location || !inspector_name || !last_inspection_date) {
+        return res.status(400).json({ error: "יש למלא את כל שדות החובה של תסקיר הבדיקה." });
+      }
+
+      const rule = STATUTORY_INTERVAL_MONTHS[category_code];
+      if (!rule) {
+        return res.status(400).json({ error: "קטגוריית ציוד לא חוקית." });
+      }
+
+      const nextDate = calculateNextInspectionDate(last_inspection_date, category_code);
+      if (!nextDate) {
+        return res.status(400).json({ error: "תאריך בדיקה אחרונה אינו תקין." });
+      }
+
+      const result = await db.prepare(`
         INSERT INTO equipment_inspections
         (equipment_name, serial_number, category_code, category_label, location, inspector_name, inspector_license, last_inspection_date, next_inspection_date, findings)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -142,79 +145,116 @@ module.exports = function registerComplianceRoutes(app, db) {
       if (String(err.message).includes("UNIQUE")) {
         return res.status(409).json({ error: "ציוד עם מספר סידורי/רישוי זה כבר רשום בפנקס." });
       }
+      console.error("POST /api/equipment error:", err);
       res.status(500).json({ error: "שגיאת שרת בשמירת תסקיר ציוד." });
     }
   });
 
-  app.delete("/api/equipment/:id", (req, res) => {
-    db.prepare("DELETE FROM equipment_inspections WHERE id = ?").run(req.params.id);
-    res.json({ deleted: true });
+  app.delete("/api/equipment/:id", async (req, res) => {
+    try {
+      await db.prepare("DELETE FROM equipment_inspections WHERE id = ?").run(req.params.id);
+      res.json({ deleted: true });
+    } catch (err) {
+      console.error("DELETE /api/equipment/:id error:", err);
+      res.status(500).json({ error: "שגיאה במחיקת תסקיר ציוד." });
+    }
   });
 
   // Work Permits & External Contractors Endpoints
-  app.get("/api/permits", (req, res) => {
-    res.json(db.prepare("SELECT * FROM work_permits ORDER BY id DESC").all());
+  app.get("/api/permits", async (req, res) => {
+    try {
+      const rows = await db.prepare("SELECT * FROM work_permits ORDER BY id DESC").all();
+      res.json(rows);
+    } catch (err) {
+      console.error("GET /api/permits error:", err);
+      res.status(500).json({ error: "שגיאה בטעינת יומן ההיתרים." });
+    }
   });
 
-  app.post("/api/permits", (req, res) => {
-    const {
-      permit_type, contractor_or_team, contractor_id_or_company,
-      location, valid_date, supervisor_name, checklist_verified, checklist_summary, safety_conditions
-    } = req.body;
+  app.post("/api/permits", async (req, res) => {
+    try {
+      const {
+        permit_type, contractor_or_team, contractor_id_or_company,
+        location, valid_date, supervisor_name, checklist_verified, checklist_summary, safety_conditions
+      } = req.body;
 
-    if (!permit_type || !contractor_or_team || !location || !valid_date || !supervisor_name) {
-      return res.status(400).json({ error: "יש למלא את כל שדות החובה בהיתר העבודה." });
-    }
-    if (!checklist_verified) {
-      return res.status(400).json({ error: "חובה לאמת ולסמן את כל תנאי הסף הסטטוטוריים לפני הנפקת היתר עבודה!" });
-    }
+      if (!permit_type || !contractor_or_team || !location || !valid_date || !supervisor_name) {
+        return res.status(400).json({ error: "יש למלא את כל שדות החובה בהיתר העבודה." });
+      }
+      if (!checklist_verified) {
+        return res.status(400).json({ error: "חובה לאמת ולסמן את כל תנאי הסף הסטטוטוריים לפני הנפקת היתר עבודה!" });
+      }
 
-    const result = db.prepare(`
-      INSERT INTO work_permits
-      (permit_type, contractor_or_team, contractor_id_or_company, location, valid_date, supervisor_name, checklist_verified, checklist_summary, status, safety_conditions)
-      VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'פעיל', ?)
-    `).run(
-      permit_type,
-      contractor_or_team.trim(),
-      (contractor_id_or_company || "").trim(),
-      location.trim(),
-      valid_date,
-      supervisor_name.trim(),
-      (checklist_summary || "").trim(),
-      (safety_conditions || "").trim()
-    );
-    res.status(201).json({ id: result.lastInsertRowid });
+      const result = await db.prepare(`
+        INSERT INTO work_permits
+        (permit_type, contractor_or_team, contractor_id_or_company, location, valid_date, supervisor_name, checklist_verified, checklist_summary, status, safety_conditions)
+        VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'פעיל', ?)
+      `).run(
+        permit_type,
+        contractor_or_team.trim(),
+        (contractor_id_or_company || "").trim(),
+        location.trim(),
+        valid_date,
+        supervisor_name.trim(),
+        (checklist_summary || "").trim(),
+        (safety_conditions || "").trim()
+      );
+      res.status(201).json({ id: result.lastInsertRowid });
+    } catch (err) {
+      console.error("POST /api/permits error:", err);
+      res.status(500).json({ error: "שגיאת שרת בהנפקת היתר עבודה." });
+    }
   });
 
-  app.patch("/api/permits/:id/close", (req, res) => {
-    db.prepare("UPDATE work_permits SET status = 'סגור והסתיים בשלום' WHERE id = ?").run(req.params.id);
-    res.json({ closed: true });
+  app.patch("/api/permits/:id/close", async (req, res) => {
+    try {
+      await db.prepare("UPDATE work_permits SET status = 'סגור והסתיים בשלום' WHERE id = ?").run(req.params.id);
+      res.json({ closed: true });
+    } catch (err) {
+      console.error("PATCH /api/permits/:id/close error:", err);
+      res.status(500).json({ error: "שגיאה בסגירת היתר עבודה." });
+    }
   });
 
   // Safety Committee Protocols Endpoints
-  app.get("/api/committee", (req, res) => {
-    res.json(db.prepare("SELECT * FROM committee_protocols ORDER BY meeting_date DESC").all());
-  });
-
-  app.post("/api/committee", (req, res) => {
-    const { meeting_date, employer_reps, worker_reps, topics, decisions } = req.body;
-    const empCount = Number(employer_reps);
-    const wrkCount = Number(worker_reps);
-    if (!meeting_date || !topics || !decisions || empCount < 1 || wrkCount < 1) {
-      return res.status(400).json({ error: "יש למלא תאריך, נציגים, נושאים והחלטות ועדת הבטיחות." });
+  app.get("/api/committee", async (req, res) => {
+    try {
+      const rows = await db.prepare("SELECT * FROM committee_protocols ORDER BY meeting_date DESC").all();
+      res.json(rows);
+    } catch (err) {
+      console.error("GET /api/committee error:", err);
+      res.status(500).json({ error: "שגיאה בטעינת פרוטוקולי ועדת הבטיחות." });
     }
-    // Section 10 of Labor Inspection Organization Law 1954: Parity representation check
-    const parity = empCount === wrkCount ? 1 : 0;
-    const result = db.prepare(`
-      INSERT INTO committee_protocols
-      (meeting_date, employer_reps, worker_reps, is_parity_compliant, topics, decisions, action_status)
-      VALUES (?, ?, ?, ?, ?, ?, 'במעקב ביצוע')
-    `).run(meeting_date, empCount, wrkCount, parity, topics.trim(), decisions.trim());
-    res.status(201).json({ id: result.lastInsertRowid, is_parity_compliant: parity });
   });
 
-  app.patch("/api/committee/:id/complete", (req, res) => {
-    db.prepare("UPDATE committee_protocols SET action_status = 'בוצע ואושר ע״י הממונה' WHERE id = ?").run(req.params.id);
-    res.json({ completed: true });
+  app.post("/api/committee", async (req, res) => {
+    try {
+      const { meeting_date, employer_reps, worker_reps, topics, decisions } = req.body;
+      const empCount = Number(employer_reps);
+      const wrkCount = Number(worker_reps);
+      if (!meeting_date || !topics || !decisions || empCount < 1 || wrkCount < 1) {
+        return res.status(400).json({ error: "יש למלא תאריך, נציגים, נושאים והחלטות ועדת הבטיחות." });
+      }
+      const parity = empCount === wrkCount ? 1 : 0;
+      const result = await db.prepare(`
+        INSERT INTO committee_protocols
+        (meeting_date, employer_reps, worker_reps, is_parity_compliant, topics, decisions, action_status)
+        VALUES (?, ?, ?, ?, ?, ?, 'במעקב ביצוע')
+      `).run(meeting_date, empCount, wrkCount, parity, topics.trim(), decisions.trim());
+      res.status(201).json({ id: result.lastInsertRowid, is_parity_compliant: parity });
+    } catch (err) {
+      console.error("POST /api/committee error:", err);
+      res.status(500).json({ error: "שגיאת שרת בשמירת פרוטוקול." });
+    }
+  });
+
+  app.patch("/api/committee/:id/complete", async (req, res) => {
+    try {
+      await db.prepare("UPDATE committee_protocols SET action_status = 'בוצע ואושר ע״י הממונה' WHERE id = ?").run(req.params.id);
+      res.json({ completed: true });
+    } catch (err) {
+      console.error("PATCH /api/committee/:id/complete error:", err);
+      res.status(500).json({ error: "שגיאה בעדכון סטטוס פרוטוקול." });
+    }
   });
 };

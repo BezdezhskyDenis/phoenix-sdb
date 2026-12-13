@@ -38,8 +38,8 @@ function computeRiskLevel(prob, sev) {
   return { score, grade: "נמוך (1-4) — מעקב שוטף" };
 }
 
-module.exports = function registerSafetyPlanAndAuthRoutes(app, db) {
-  db.exec(`
+module.exports = async function registerSafetyPlanAndAuthRoutes(app, db) {
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS safety_officers (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       username TEXT NOT NULL UNIQUE,
@@ -87,21 +87,21 @@ module.exports = function registerSafetyPlanAndAuthRoutes(app, db) {
   `);
 
   // Seed default Safety Officer login if empty (admin / Phoenix2026!)
-  const officerCount = db.prepare("SELECT COUNT(*) as count FROM safety_officers").get().count;
-  if (officerCount === 0) {
+  const officerRow = await db.prepare("SELECT COUNT(*) as count FROM safety_officers").get();
+  if (Number(officerRow?.count || 0) === 0) {
     const defaultPass = process.env.ADMIN_INITIAL_PASSWORD || "Phoenix2026!";
     const salt = crypto.randomBytes(16).toString("hex");
     const hash = hashPassword(defaultPass, salt);
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO safety_officers (username, full_name, competency_cert_no, password_salt, password_hash)
       VALUES (?, ?, ?, ?, ?)
     `).run("admin", "ממונה בטיחות ראשי", "אישור כשירות מס׳ 50921", salt, hash);
   }
 
   // Seed initial Annual Plan if empty
-  const planCount = db.prepare("SELECT COUNT(*) as count FROM annual_safety_plan").get().count;
-  if (planCount === 0) {
-    db.prepare(`
+  const planRow = await db.prepare("SELECT COUNT(*) as count FROM annual_safety_plan").get();
+  if (Number(planRow?.count || 0) === 0) {
+    await db.prepare(`
       INSERT INTO annual_safety_plan
       (plan_year, employer_name, ceo_name, policy_statement, emergency_drill_date, occupational_health_clinic, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -134,155 +134,206 @@ module.exports = function registerSafetyPlanAndAuthRoutes(app, db) {
   });
 
   // Auth Endpoints
-  app.post("/api/auth/login", (req, res) => {
-    const { username, password } = req.body;
-    if (!username || !password) {
-      return res.status(400).json({ error: "יש להזין שם משתמש וסיסמה." });
-    }
-    const officer = db.prepare("SELECT * FROM safety_officers WHERE username = ?").get(String(username).trim());
-    if (!officer) {
-      return res.status(401).json({ error: "שם משתמש או סיסמה שגויים." });
-    }
-    const candidateHash = hashPassword(String(password), officer.password_salt);
-    if (candidateHash !== officer.password_hash) {
-      return res.status(401).json({ error: "שם משתמש או סיסמה שגויים." });
-    }
-
-    const token = signToken({
-      id: officer.id,
-      username: officer.username,
-      full_name: officer.full_name,
-      competency_cert_no: officer.competency_cert_no,
-      exp: Date.now() + 1000 * 60 * 60 * 12 // 12 hours
-    });
-    res.json({
-      token,
-      officer: {
-        full_name: officer.full_name,
-        competency_cert_no: officer.competency_cert_no
+  app.post("/api/auth/login", async (req, res) => {
+    try {
+      const { username, password } = req.body;
+      if (!username || !password) {
+        return res.status(400).json({ error: "יש להזין שם משתמש וסיסמה." });
       }
-    });
+      const officer = await db.prepare("SELECT * FROM safety_officers WHERE username = ?").get(String(username).trim());
+      if (!officer) {
+        return res.status(401).json({ error: "שם משתמש או סיסמה שגויים." });
+      }
+      const candidateHash = hashPassword(String(password), officer.password_salt);
+      if (candidateHash !== officer.password_hash) {
+        return res.status(401).json({ error: "שם משתמש או סיסמה שגויים." });
+      }
+
+      const token = signToken({
+        id: officer.id,
+        username: officer.username,
+        full_name: officer.full_name,
+        competency_cert_no: officer.competency_cert_no,
+        exp: Date.now() + 1000 * 60 * 60 * 12
+      });
+      res.json({
+        token,
+        officer: {
+          full_name: officer.full_name,
+          competency_cert_no: officer.competency_cert_no
+        }
+      });
+    } catch (err) {
+      console.error("Login error:", err);
+      res.status(500).json({ error: "שגיאת שרת בהתחברות." });
+    }
   });
 
-  app.post("/api/auth/change-password", (req, res) => {
-    const { new_password, full_name, competency_cert_no } = req.body;
-    if (!new_password || String(new_password).length < 8) {
-      return res.status(400).json({ error: "הסיסמה החדשה חייבת להכיל לפחות 8 תווים." });
+  app.post("/api/auth/change-password", async (req, res) => {
+    try {
+      const { new_password, full_name, competency_cert_no } = req.body;
+      if (!new_password || String(new_password).length < 8) {
+        return res.status(400).json({ error: "הסיסמה החדשה חייבת להכיל לפחות 8 תווים." });
+      }
+      const salt = crypto.randomBytes(16).toString("hex");
+      const hash = hashPassword(String(new_password), salt);
+      await db.prepare(`
+        UPDATE safety_officers
+        SET password_salt = ?, password_hash = ?, full_name = COALESCE(NULLIF(?, ''), full_name), competency_cert_no = COALESCE(NULLIF(?, ''), competency_cert_no)
+        WHERE id = ?
+      `).run(salt, hash, (full_name || "").trim(), (competency_cert_no || "").trim(), req.officer.id);
+      res.json({ updated: true });
+    } catch (err) {
+      console.error("Change password error:", err);
+      res.status(500).json({ error: "שגיאת שרת בעדכון סיסמה." });
     }
-    const salt = crypto.randomBytes(16).toString("hex");
-    const hash = hashPassword(String(new_password), salt);
-    db.prepare(`
-      UPDATE safety_officers
-      SET password_salt = ?, password_hash = ?, full_name = COALESCE(NULLIF(?, ''), full_name), competency_cert_no = COALESCE(NULLIF(?, ''), competency_cert_no)
-      WHERE id = ?
-    `).run(salt, hash, (full_name || "").trim(), (competency_cert_no || "").trim(), req.officer.id);
-    res.json({ updated: true });
   });
 
   // Annual Safety Management Plan (2013 Regulations)
-  app.get("/api/safety-plan", (req, res) => {
-    const plan = db.prepare("SELECT * FROM annual_safety_plan ORDER BY id DESC LIMIT 1").get();
-    res.json(plan || null);
+  app.get("/api/safety-plan", async (req, res) => {
+    try {
+      const plan = await db.prepare("SELECT * FROM annual_safety_plan ORDER BY id DESC LIMIT 1").get();
+      res.json(plan || null);
+    } catch (err) {
+      console.error("GET /api/safety-plan error:", err);
+      res.status(500).json({ error: "שגיאה בטעינת תכנית הבטיחות השנתית." });
+    }
   });
 
-  app.post("/api/safety-plan", (req, res) => {
-    const { plan_year, employer_name, ceo_name, policy_statement, emergency_drill_date, occupational_health_clinic } = req.body;
-    if (!plan_year || !employer_name || !ceo_name || !policy_statement || !emergency_drill_date) {
-      return res.status(400).json({ error: "יש למלא את כל שדות החובה בתכנית ניהול הבטיחות השנתית." });
+  app.post("/api/safety-plan", async (req, res) => {
+    try {
+      const { plan_year, employer_name, ceo_name, policy_statement, emergency_drill_date, occupational_health_clinic } = req.body;
+      if (!plan_year || !employer_name || !ceo_name || !policy_statement || !emergency_drill_date) {
+        return res.status(400).json({ error: "יש למלא את כל שדות החובה בתכנית ניהול הבטיחות השנתית." });
+      }
+      const today = new Date().toISOString().slice(0, 10);
+      const result = await db.prepare(`
+        INSERT INTO annual_safety_plan
+        (plan_year, employer_name, ceo_name, policy_statement, emergency_drill_date, occupational_health_clinic, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        Number(plan_year),
+        employer_name.trim(),
+        ceo_name.trim(),
+        policy_statement.trim(),
+        emergency_drill_date,
+        (occupational_health_clinic || "").trim(),
+        today
+      );
+      res.status(201).json({ id: result.lastInsertRowid });
+    } catch (err) {
+      console.error("POST /api/safety-plan error:", err);
+      res.status(500).json({ error: "שגיאת שרת בשמירת תכנית הבטיחות." });
     }
-    const today = new Date().toISOString().slice(0, 10);
-    const result = db.prepare(`
-      INSERT INTO annual_safety_plan
-      (plan_year, employer_name, ceo_name, policy_statement, emergency_drill_date, occupational_health_clinic, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      Number(plan_year),
-      employer_name.trim(),
-      ceo_name.trim(),
-      policy_statement.trim(),
-      emergency_drill_date,
-      (occupational_health_clinic || "").trim(),
-      today
-    );
-    res.status(201).json({ id: result.lastInsertRowid });
   });
 
   // 5x5 Risk Matrix Endpoints
-  app.get("/api/risk-matrix", (req, res) => {
-    res.json(db.prepare("SELECT * FROM risk_matrix ORDER BY risk_score DESC, id DESC").all());
-  });
-
-  app.post("/api/risk-matrix", (req, res) => {
-    const { process_or_station, hazard_description, probability, severity, control_hierarchy, preventive_measures, responsible_person } = req.body;
-    const p = Number(probability);
-    const s = Number(severity);
-    if (!process_or_station || !hazard_description || !control_hierarchy || !preventive_measures || !responsible_person || p < 1 || p > 5 || s < 1 || s > 5) {
-      return res.status(400).json({ error: "יש למלא את כל שדות סקר הסיכונים ולוודא הסתברות וחומרה בין 1 ל-5." });
+  app.get("/api/risk-matrix", async (req, res) => {
+    try {
+      const rows = await db.prepare("SELECT * FROM risk_matrix ORDER BY risk_score DESC, id DESC").all();
+      res.json(rows);
+    } catch (err) {
+      console.error("GET /api/risk-matrix error:", err);
+      res.status(500).json({ error: "שגיאה בטעינת מטריצת הסיכונים." });
     }
-    const { score, grade } = computeRiskLevel(p, s);
-    const result = db.prepare(`
-      INSERT INTO risk_matrix
-      (process_or_station, hazard_description, probability, severity, risk_score, risk_grade, control_hierarchy, preventive_measures, responsible_person)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      process_or_station.trim(),
-      hazard_description.trim(),
-      p,
-      s,
-      score,
-      grade,
-      control_hierarchy,
-      preventive_measures.trim(),
-      responsible_person.trim()
-    );
-    res.status(201).json({ id: result.lastInsertRowid, risk_score: score, risk_grade: grade });
   });
 
-  app.delete("/api/risk-matrix/:id", (req, res) => {
-    db.prepare("DELETE FROM risk_matrix WHERE id = ?").run(req.params.id);
-    res.json({ deleted: true });
+  app.post("/api/risk-matrix", async (req, res) => {
+    try {
+      const { process_or_station, hazard_description, probability, severity, control_hierarchy, preventive_measures, responsible_person } = req.body;
+      const p = Number(probability);
+      const s = Number(severity);
+      if (!process_or_station || !hazard_description || !control_hierarchy || !preventive_measures || !responsible_person || p < 1 || p > 5 || s < 1 || s > 5) {
+        return res.status(400).json({ error: "יש למלא את כל שדות סקר הסיכונים ולוודא הסתברות וחומרה בין 1 ל-5." });
+      }
+      const { score, grade } = computeRiskLevel(p, s);
+      const result = await db.prepare(`
+        INSERT INTO risk_matrix
+        (process_or_station, hazard_description, probability, severity, risk_score, risk_grade, control_hierarchy, preventive_measures, responsible_person)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        process_or_station.trim(),
+        hazard_description.trim(),
+        p,
+        s,
+        score,
+        grade,
+        control_hierarchy,
+        preventive_measures.trim(),
+        responsible_person.trim()
+      );
+      res.status(201).json({ id: result.lastInsertRowid, risk_score: score, risk_grade: grade });
+    } catch (err) {
+      console.error("POST /api/risk-matrix error:", err);
+      res.status(500).json({ error: "שגיאת שרת בשמירת הסיכון." });
+    }
+  });
+
+  app.delete("/api/risk-matrix/:id", async (req, res) => {
+    try {
+      await db.prepare("DELETE FROM risk_matrix WHERE id = ?").run(req.params.id);
+      res.json({ deleted: true });
+    } catch (err) {
+      console.error("DELETE /api/risk-matrix/:id error:", err);
+      res.status(500).json({ error: "שגיאה במחיקת רשומת סיכון." });
+    }
   });
 
   // Hazardous Materials (HazMat) & SDS Register (1993 Law)
-  app.get("/api/hazmat", (req, res) => {
-    const rows = db.prepare("SELECT * FROM hazmat_register ORDER BY poisons_permit_expiry ASC").all();
-    const enriched = rows.map((h) => {
-      const daysLeft = Math.ceil((new Date(h.poisons_permit_expiry) - new Date()) / (1000 * 60 * 60 * 24));
-      const complianceIssue = !h.has_hebrew_sds || !h.has_secondary_containment || daysLeft < 0;
-      return { ...h, permit_days_left: daysLeft, has_compliance_gap: complianceIssue };
-    });
-    res.json(enriched);
-  });
-
-  app.post("/api/hazmat", (req, res) => {
-    const {
-      chemical_name, un_or_cas_number, hazard_class, storage_location,
-      max_quantity, has_hebrew_sds, has_secondary_containment, poisons_permit_expiry
-    } = req.body;
-
-    if (!chemical_name || !un_or_cas_number || !hazard_class || !storage_location || !max_quantity || !poisons_permit_expiry) {
-      return res.status(400).json({ error: "יש למלא את כל שדות החובה במרשם החומרים המסוכנים." });
+  app.get("/api/hazmat", async (req, res) => {
+    try {
+      const rows = await db.prepare("SELECT * FROM hazmat_register ORDER BY poisons_permit_expiry ASC").all();
+      const enriched = rows.map((h) => {
+        const daysLeft = Math.ceil((new Date(h.poisons_permit_expiry) - new Date()) / (1000 * 60 * 60 * 24));
+        const complianceIssue = !h.has_hebrew_sds || !h.has_secondary_containment || daysLeft < 0;
+        return { ...h, permit_days_left: daysLeft, has_compliance_gap: complianceIssue };
+      });
+      res.json(enriched);
+    } catch (err) {
+      console.error("GET /api/hazmat error:", err);
+      res.status(500).json({ error: "שגיאה בטעינת מרשם החומרים המסוכנים." });
     }
-    const result = db.prepare(`
-      INSERT INTO hazmat_register
-      (chemical_name, un_or_cas_number, hazard_class, storage_location, max_quantity, has_hebrew_sds, has_secondary_containment, poisons_permit_expiry)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      chemical_name.trim(),
-      un_or_cas_number.trim(),
-      hazard_class,
-      storage_location.trim(),
-      max_quantity.trim(),
-      has_hebrew_sds ? 1 : 0,
-      has_secondary_containment ? 1 : 0,
-      poisons_permit_expiry
-    );
-    res.status(201).json({ id: result.lastInsertRowid });
   });
 
-  app.delete("/api/hazmat/:id", (req, res) => {
-    db.prepare("DELETE FROM hazmat_register WHERE id = ?").run(req.params.id);
-    res.json({ deleted: true });
+  app.post("/api/hazmat", async (req, res) => {
+    try {
+      const {
+        chemical_name, un_or_cas_number, hazard_class, storage_location,
+        max_quantity, has_hebrew_sds, has_secondary_containment, poisons_permit_expiry
+      } = req.body;
+
+      if (!chemical_name || !un_or_cas_number || !hazard_class || !storage_location || !max_quantity || !poisons_permit_expiry) {
+        return res.status(400).json({ error: "יש למלא את כל שדות החובה במרשם החומרים המסוכנים." });
+      }
+      const result = await db.prepare(`
+        INSERT INTO hazmat_register
+        (chemical_name, un_or_cas_number, hazard_class, storage_location, max_quantity, has_hebrew_sds, has_secondary_containment, poisons_permit_expiry)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        chemical_name.trim(),
+        un_or_cas_number.trim(),
+        hazard_class,
+        storage_location.trim(),
+        max_quantity.trim(),
+        has_hebrew_sds ? 1 : 0,
+        has_secondary_containment ? 1 : 0,
+        poisons_permit_expiry
+      );
+      res.status(201).json({ id: result.lastInsertRowid });
+    } catch (err) {
+      console.error("POST /api/hazmat error:", err);
+      res.status(500).json({ error: "שגיאת שרת בשמירת חומר מסוכן." });
+    }
+  });
+
+  app.delete("/api/hazmat/:id", async (req, res) => {
+    try {
+      await db.prepare("DELETE FROM hazmat_register WHERE id = ?").run(req.params.id);
+      res.json({ deleted: true });
+    } catch (err) {
+      console.error("DELETE /api/hazmat/:id error:", err);
+      res.status(500).json({ error: "שגיאה במחיקת חומר מסוכן." });
+    }
   });
 
   // Production Static Hosting: Serve compiled React frontend when deployed online
