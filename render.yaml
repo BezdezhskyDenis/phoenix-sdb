@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: phoenix-sdb
+    runtime: node
+    plan: free
+    buildCommand: npm run build
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: 22.14.0
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: ADMIN_INITIAL_PASSWORD
+        value: Phoenix2026!
