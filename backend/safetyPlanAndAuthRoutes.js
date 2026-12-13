@@ -44,6 +44,8 @@ module.exports = async function registerSafetyPlanAndAuthRoutes(app, db) {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       username TEXT NOT NULL UNIQUE,
       full_name TEXT NOT NULL,
+      role_title TEXT DEFAULT 'ממונה בטיחות',
+      email TEXT DEFAULT '',
       competency_cert_no TEXT NOT NULL,
       password_salt TEXT NOT NULL,
       password_hash TEXT NOT NULL
@@ -84,7 +86,27 @@ module.exports = async function registerSafetyPlanAndAuthRoutes(app, db) {
       has_secondary_containment INTEGER DEFAULT 0,
       poisons_permit_expiry TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS study_materials (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      category TEXT NOT NULL,
+      theme TEXT NOT NULL,
+      source_file_type TEXT DEFAULT 'מסמך לימוד',
+      legal_reference TEXT DEFAULT '',
+      summary TEXT NOT NULL,
+      key_points TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
   `);
+
+  // Safe column check if safety_officers existed from an earlier version
+  try {
+    await db.exec(`ALTER TABLE safety_officers ADD COLUMN role_title TEXT DEFAULT 'ממונה בטיחות'`);
+  } catch (_) {}
+  try {
+    await db.exec(`ALTER TABLE safety_officers ADD COLUMN email TEXT DEFAULT ''`);
+  } catch (_) {}
 
   // Seed default Safety Officer login if empty (admin / Phoenix2026!)
   const officerRow = await db.prepare("SELECT COUNT(*) as count FROM safety_officers").get();
@@ -93,9 +115,9 @@ module.exports = async function registerSafetyPlanAndAuthRoutes(app, db) {
     const salt = crypto.randomBytes(16).toString("hex");
     const hash = hashPassword(defaultPass, salt);
     await db.prepare(`
-      INSERT INTO safety_officers (username, full_name, competency_cert_no, password_salt, password_hash)
-      VALUES (?, ?, ?, ?, ?)
-    `).run("admin", "ממונה בטיחות ראשי", "אישור כשירות מס׳ 50921", salt, hash);
+      INSERT INTO safety_officers (username, full_name, role_title, email, competency_cert_no, password_salt, password_hash)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run("admin", "ממונה בטיחות ראשי", "ממונה בטיחות מוסמך", "", "אישור כשירות מס׳ 50921", salt, hash);
   }
 
   // Seed initial Annual Plan if empty
@@ -116,6 +138,25 @@ module.exports = async function registerSafetyPlanAndAuthRoutes(app, db) {
     );
   }
 
+  // Seed starter study material placeholder ready for your PDF/Word materials
+  const studyRow = await db.prepare("SELECT COUNT(*) as count FROM study_materials").get();
+  if (Number(studyRow?.count || 0) === 0) {
+    await db.prepare(`
+      INSERT INTO study_materials
+      (title, category, theme, source_file_type, legal_reference, summary, key_points, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      "תשתית חומרי לימוד קורס ממוני בטיחות — הכנה לקליטת PDF ו-Word",
+      "חומרי לימוד והכשרה",
+      "תפקידי ממונה בטיחות וחקיקה",
+      "הכנה לקבצי PDF/DOCX",
+      "נבו 74793 | נבו 98546 | ISMB",
+      "קטגוריה ייעודית לקליטת סיכומי לימוד, מצגות, קבצי PDF ומסמכי Word לפי נושאים ותקנות.",
+      "מיון לפי קטגוריה ונושא | חיפוש מהיר | הצגה מסודרת לעובדים ולממונה הבטיחות",
+      new Date().toISOString().slice(0, 10)
+    );
+  }
+
   // Protect write operations across ALL /api/* routes (POST, PATCH, PUT, DELETE)
   app.use("/api", (req, res, next) => {
     if (req.method === "GET" || req.path === "/auth/login") {
@@ -126,21 +167,21 @@ module.exports = async function registerSafetyPlanAndAuthRoutes(app, db) {
     const verified = verifyToken(token);
     if (!verified) {
       return res.status(401).json({
-        error: "פעולה זו מחייבת התחברות של ממונה בטיחות בעל אישור כשירות (כפתור התחברות בראש העמוד)."
+        error: "פעולה זו מחייבת התחברות של ממונה בטיחות או משתמש מורשה (לחץ על 'התחברות / הרשמה' בראש העמוד)."
       });
     }
     req.officer = verified;
     next();
   });
 
-  // Auth Endpoints
+  // Auth Login
   app.post("/api/auth/login", async (req, res) => {
     try {
       const { username, password } = req.body;
       if (!username || !password) {
         return res.status(400).json({ error: "יש להזין שם משתמש וסיסמה." });
       }
-      const officer = await db.prepare("SELECT * FROM safety_officers WHERE username = ?").get(String(username).trim());
+      const officer = await db.prepare("SELECT * FROM safety_officers WHERE username = ?").get(String(username).trim().toLowerCase());
       if (!officer) {
         return res.status(401).json({ error: "שם משתמש או סיסמה שגויים." });
       }
@@ -153,13 +194,20 @@ module.exports = async function registerSafetyPlanAndAuthRoutes(app, db) {
         id: officer.id,
         username: officer.username,
         full_name: officer.full_name,
+        role_title: officer.role_title || "ממונה בטיחות",
+        email: officer.email || "",
         competency_cert_no: officer.competency_cert_no,
         exp: Date.now() + 1000 * 60 * 60 * 12
       });
+
       res.json({
         token,
         officer: {
+          id: officer.id,
+          username: officer.username,
           full_name: officer.full_name,
+          role_title: officer.role_title || "ממונה בטיחות",
+          email: officer.email || "",
           competency_cert_no: officer.competency_cert_no
         }
       });
@@ -169,6 +217,66 @@ module.exports = async function registerSafetyPlanAndAuthRoutes(app, db) {
     }
   });
 
+  // Self profile update + self password change
+  app.patch("/api/auth/me", async (req, res) => {
+    try {
+      const { full_name, role_title, email, competency_cert_no, current_password, new_password } = req.body;
+      const existing = await db.prepare("SELECT * FROM safety_officers WHERE id = ?").get(req.officer.id);
+      if (!existing) {
+        return res.status(404).json({ error: "משתמש לא נמצא." });
+      }
+
+      let nextSalt = existing.password_salt;
+      let nextHash = existing.password_hash;
+
+      if (new_password && String(new_password).trim().length > 0) {
+        if (!current_password) {
+          return res.status(400).json({ error: "יש להזין סיסמה נוכחית כדי לשנות סיסמה." });
+        }
+        const checkCurrent = hashPassword(String(current_password), existing.password_salt);
+        if (checkCurrent !== existing.password_hash) {
+          return res.status(401).json({ error: "הסיסמה הנוכחית שגויה." });
+        }
+        if (String(new_password).length < 8) {
+          return res.status(400).json({ error: "הסיסמה החדשה חייבת להכיל לפחות 8 תווים." });
+        }
+        nextSalt = crypto.randomBytes(16).toString("hex");
+        nextHash = hashPassword(String(new_password), nextSalt);
+      }
+
+      const updatedFullName = (full_name || existing.full_name).trim();
+      const updatedRoleTitle = (role_title || existing.role_title || "ממונה בטיחות").trim();
+      const updatedEmail = email !== undefined ? String(email).trim() : (existing.email || "");
+      const updatedCert = (competency_cert_no || existing.competency_cert_no).trim();
+
+      await db.prepare(`
+        UPDATE safety_officers
+        SET full_name = ?, role_title = ?, email = ?, competency_cert_no = ?, password_salt = ?, password_hash = ?
+        WHERE id = ?
+      `).run(updatedFullName, updatedRoleTitle, updatedEmail, updatedCert, nextSalt, nextHash, existing.id);
+
+      const updatedOfficer = {
+        id: existing.id,
+        username: existing.username,
+        full_name: updatedFullName,
+        role_title: updatedRoleTitle,
+        email: updatedEmail,
+        competency_cert_no: updatedCert
+      };
+
+      const freshToken = signToken({
+        ...updatedOfficer,
+        exp: Date.now() + 1000 * 60 * 60 * 12
+      });
+
+      res.json({ updated: true, token: freshToken, officer: updatedOfficer });
+    } catch (err) {
+      console.error("PATCH /api/auth/me error:", err);
+      res.status(500).json({ error: "שגיאת שרת בעדכון הפרופיל האישי." });
+    }
+  });
+
+  // Backward-compatible password endpoint
   app.post("/api/auth/change-password", async (req, res) => {
     try {
       const { new_password, full_name, competency_cert_no } = req.body;
@@ -186,6 +294,169 @@ module.exports = async function registerSafetyPlanAndAuthRoutes(app, db) {
     } catch (err) {
       console.error("Change password error:", err);
       res.status(500).json({ error: "שגיאת שרת בעדכון סיסמה." });
+    }
+  });
+
+  // Users Management Endpoints (list, register new user, update existing user, delete user)
+  app.get("/api/users", async (req, res) => {
+    try {
+      const rows = await db.prepare(`
+        SELECT id, username, full_name, role_title, email, competency_cert_no
+        FROM safety_officers
+        ORDER BY id ASC
+      `).all();
+      res.json(rows);
+    } catch (err) {
+      console.error("GET /api/users error:", err);
+      res.status(500).json({ error: "שגיאה בטעינת רשימת המשתמשים." });
+    }
+  });
+
+  app.post("/api/users/register", async (req, res) => {
+    try {
+      const { username, password, full_name, role_title, email, competency_cert_no } = req.body;
+      const cleanUser = String(username || "").trim().toLowerCase();
+      if (!cleanUser || !/^[a-z0-9._-]{3,30}$/.test(cleanUser)) {
+        return res.status(400).json({ error: "שם משתמש חייב להכיל 3-30 תווים באנגלית/מספרים (ללא רווחים)." });
+      }
+      if (!password || String(password).length < 8) {
+        return res.status(400).json({ error: "סיסמה חייבת להכיל לפחות 8 תווים." });
+      }
+      if (!full_name) {
+        return res.status(400).json({ error: "יש להזין שם מלא למשתמש החדש." });
+      }
+
+      const salt = crypto.randomBytes(16).toString("hex");
+      const hash = hashPassword(String(password), salt);
+
+      const result = await db.prepare(`
+        INSERT INTO safety_officers (username, full_name, role_title, email, competency_cert_no, password_salt, password_hash)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        cleanUser,
+        String(full_name).trim(),
+        String(role_title || "נאמן / ממונה בטיחות").trim(),
+        String(email || "").trim(),
+        String(competency_cert_no || "בהכשרה / בתוקף").trim(),
+        salt,
+        hash
+      );
+
+      res.status(201).json({ id: result.lastInsertRowid, username: cleanUser });
+    } catch (err) {
+      if (String(err.message).includes("UNIQUE")) {
+        return res.status(409).json({ error: "שם המשתמש כבר קיים במערכת." });
+      }
+      console.error("POST /api/users/register error:", err);
+      res.status(500).json({ error: "שגיאת שרת ביצירת משתמש חדש." });
+    }
+  });
+
+  app.patch("/api/users/:id", async (req, res) => {
+    try {
+      const userId = Number(req.params.id);
+      const target = await db.prepare("SELECT * FROM safety_officers WHERE id = ?").get(userId);
+      if (!target) {
+        return res.status(404).json({ error: "משתמש לא נמצא." });
+      }
+
+      const { full_name, role_title, email, competency_cert_no, new_password } = req.body;
+      let nextSalt = target.password_salt;
+      let nextHash = target.password_hash;
+
+      if (new_password && String(new_password).trim().length > 0) {
+        if (String(new_password).length < 8) {
+          return res.status(400).json({ error: "סיסמה חדשה חייבת להכיל לפחות 8 תווים." });
+        }
+        nextSalt = crypto.randomBytes(16).toString("hex");
+        nextHash = hashPassword(String(new_password), nextSalt);
+      }
+
+      await db.prepare(`
+        UPDATE safety_officers
+        SET full_name = ?, role_title = ?, email = ?, competency_cert_no = ?, password_salt = ?, password_hash = ?
+        WHERE id = ?
+      `).run(
+        String(full_name || target.full_name).trim(),
+        String(role_title || target.role_title || "ממונה בטיחות").trim(),
+        email !== undefined ? String(email).trim() : (target.email || ""),
+        String(competency_cert_no || target.competency_cert_no).trim(),
+        nextSalt,
+        nextHash,
+        userId
+      );
+
+      res.json({ updated: true });
+    } catch (err) {
+      console.error("PATCH /api/users/:id error:", err);
+      res.status(500).json({ error: "שגיאת שרת בעדכון פרטי משתמש." });
+    }
+  });
+
+  app.delete("/api/users/:id", async (req, res) => {
+    try {
+      const userId = Number(req.params.id);
+      if (userId === Number(req.officer.id)) {
+        return res.status(400).json({ error: "לא ניתן למחוק את המשתמש המחובר כעת." });
+      }
+      const totalRow = await db.prepare("SELECT COUNT(*) as count FROM safety_officers").get();
+      if (Number(totalRow?.count || 0) <= 1) {
+        return res.status(400).json({ error: "חייב להישאר לפחות משתמש ניהול אחד במערכת." });
+      }
+      await db.prepare("DELETE FROM safety_officers WHERE id = ?").run(userId);
+      res.json({ deleted: true });
+    } catch (err) {
+      console.error("DELETE /api/users/:id error:", err);
+      res.status(500).json({ error: "שגיאה במחיקת משתמש." });
+    }
+  });
+
+  // Study Materials Vault (Preparation for PDF / Word study materials)
+  app.get("/api/study-materials", async (req, res) => {
+    try {
+      const rows = await db.prepare("SELECT * FROM study_materials ORDER BY id DESC").all();
+      res.json(rows);
+    } catch (err) {
+      console.error("GET /api/study-materials error:", err);
+      res.status(500).json({ error: "שגיאה בטעינת חומרי הלימוד." });
+    }
+  });
+
+  app.post("/api/study-materials", async (req, res) => {
+    try {
+      const { title, category, theme, source_file_type, legal_reference, summary, key_points } = req.body;
+      if (!title || !category || !theme || !summary || !key_points) {
+        return res.status(400).json({ error: "יש למלא כותרת, קטגוריה, נושא, תקציר ונקודות מפתח." });
+      }
+      const createdAt = new Date().toISOString().slice(0, 10);
+      const result = await db.prepare(`
+        INSERT INTO study_materials
+        (title, category, theme, source_file_type, legal_reference, summary, key_points, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        String(title).trim(),
+        String(category).trim(),
+        String(theme).trim(),
+        String(source_file_type || "PDF / Word").trim(),
+        String(legal_reference || "").trim(),
+        String(summary).trim(),
+        String(key_points).trim(),
+        createdAt
+      );
+      res.status(201).json({ id: result.lastInsertRowid });
+    } catch (err) {
+      console.error("POST /api/study-materials error:", err);
+      res.status(500).json({ error: "שגיאת שרת בשמירת חומר הלימוד." });
+    }
+  });
+
+  app.delete("/api/study-materials/:id", async (req, res) => {
+    try {
+      await db.prepare("DELETE FROM study_materials WHERE id = ?").run(req.params.id);
+      res.json({ deleted: true });
+    } catch (err) {
+      console.error("DELETE /api/study-materials/:id error:", err);
+      res.status(500).json({ error: "שגיאה במחיקת חומר הלימוד." });
     }
   });
 
